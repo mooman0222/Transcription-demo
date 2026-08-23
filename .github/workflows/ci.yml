@@ -13,8 +13,10 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - name: Install dev dependencies
-        run: pip install -r requirements-dev.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Import check (runtime deps)
+        run: python -c "import faster_whisper, pyannote.audio, av, numpy"
       - name: Lint
         run: ruff check .
       - name: Test

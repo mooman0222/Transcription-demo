@@ -6,6 +6,7 @@
 import io
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import transcribe_diarize as td
@@ -183,3 +184,80 @@ def test_get_hf_token_missing_exits(monkeypatch):
     args = SimpleNamespace(hf_token=None)
     with pytest.raises(SystemExit):
         td.get_hf_token(args)
+
+
+# map_segment_to_chunk
+
+# 元タイムライン: チャンク0=[1.0,2.5] チャンク1=[3.0,4.5] チャンク2=[5.0,6.5]
+# 各チャンク長 1.5s → 連結音声上のオフセット [0.0, 1.5, 3.0]
+OFFSETS = np.array([0.0, 1.5, 3.0])
+STARTS = [1.0, 3.0, 5.0]
+ENDS = [2.5, 4.5, 6.5]
+
+
+def test_map_segment_inside_first_chunk():
+    mapped = td.map_segment_to_chunk(0.1, 0.9, OFFSETS, STARTS, ENDS)
+    assert mapped == (0, 1.1, 1.9)
+
+
+def test_map_segment_by_center_across_boundary():
+    # 連結音声上 1.4-1.6 はチャンク0末尾とチャンク1先頭を跨ぐが、中心 1.5 はチャンク1側
+    mapped = td.map_segment_to_chunk(1.4, 1.6, OFFSETS, STARTS, ENDS)
+    assert mapped == (1, 3.0, 3.1)
+
+
+def test_map_segment_end_clipped_to_chunk_region():
+    # チャンク0の終端(2.5)を超えるセグメントはクリップされる
+    mapped = td.map_segment_to_chunk(0.2, 1.6, OFFSETS, STARTS, ENDS)
+    assert mapped == (0, 1.2, 2.5)
+
+
+def test_map_segment_zero_length_returns_none():
+    assert td.map_segment_to_chunk(1.5, 1.5, OFFSETS, STARTS, ENDS) is None
+
+
+def test_map_segment_past_last_chunk_clips_to_last():
+    # 連結音声上の末尾を超えるセグメントは最後のチャンクに収める
+    mapped = td.map_segment_to_chunk(4.4, 4.9, OFFSETS, STARTS, ENDS)
+    assert mapped == (2, 6.4, 6.5)
+
+
+# transcribe_trimmed
+
+
+class _FakeWhisperSegments:
+    def __init__(self, segments, language="ja"):
+        self._segs = segments
+        self.language = language
+        self.language_probability = 0.95
+
+    def __iter__(self):
+        return iter(self._segs)
+
+
+def test_transcribe_trimmed_maps_segments_to_turns(monkeypatch):
+    sr = 16000
+    monkeypatch.setattr(
+        td, "load_audio_16k", lambda path: np.zeros(5 * sr, dtype=np.float32)
+    )
+    # チャンク0=[0.75,2.75](話者A) チャンク1=[2.75,4.75](話者B)
+    # セグメント [1.5,2.0] は中心 1.75 がチャンク0側 → 話者A
+    # セグメント [1.9,2.3] は中心 2.1 がチャンク1側 → 話者B（境界跨ぎの中心判定）
+    fake = _FakeWhisperSegments(
+        [
+            _Segment(0.1, 0.9, "こんにちは"),
+            _Segment(1.5, 2.0, "さようなら"),
+            _Segment(1.9, 2.3, "おつかれさま"),
+        ]
+    )
+    monkeypatch.setattr(td, "transcribe", lambda model, audio, language: (fake, fake))
+
+    assigned, info = td.transcribe_trimmed(
+        "dummy", None, "ja", [(1.0, 2.5, "A"), (3.0, 4.5, "B")]
+    )
+    assert assigned == [
+        (0.85, 1.65, "A", "こんにちは"),
+        (2.25, 2.75, "A", "さようなら"),
+        (2.75, 3.05, "B", "おつかれさま"),
+    ]
+    assert info.language == "ja"

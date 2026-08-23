@@ -140,7 +140,11 @@ def load_audio_16k(path: str):
     import numpy as np
 
     container = av.open(path)
-    stream = container.streams.audio[0]
+    try:
+        stream = container.streams.audio[0]
+    except IndexError:
+        container.close()
+        sys.exit(f"Error: {path} に音声ストリームが含まれていません")
     resampler = av.AudioResampler(format="flt", layout="mono", rate=16000)
 
     def _collect(frame):
@@ -172,6 +176,36 @@ def get_turns(diarization, min_turn: float = 0.2) -> list[tuple]:
     return turns
 
 
+def map_segment_to_chunk(
+    seg_start: float,
+    seg_end: float,
+    offsets,
+    chunk_starts: list[float],
+    chunk_ends: list[float],
+) -> tuple[int, float, float] | None:
+    """連結音声上のセグメントを元タイムラインのチャンクにマッピングする。
+
+    - セグメントの中心位置でチャンクを選ぶ（境界跨ぎの話者誤割当を防ぐ）
+    - タイムスタンプはチャンクの元区間内にクリップする
+    - 空区間になった場合は None を返す
+    """
+    import numpy as np
+
+    mid = (seg_start + seg_end) / 2
+    idx = int(np.searchsorted(offsets, mid, side="right") - 1)
+    idx = min(max(idx, 0), len(chunk_starts) - 1)
+    orig_start = chunk_starts[idx] + (seg_start - offsets[idx])
+    orig_end = chunk_starts[idx] + (seg_end - offsets[idx])
+    upper = chunk_ends[idx]
+    if idx + 1 < len(chunk_starts):
+        upper = min(upper, chunk_starts[idx + 1])
+    orig_start = max(orig_start, chunk_starts[idx])
+    orig_end = min(orig_end, upper)
+    if orig_end <= orig_start:
+        return None
+    return idx, orig_start, orig_end
+
+
 def transcribe_trimmed(model, audio: str, language: str | None, turns, padding: float = 0.25):
     """無音を除去した音声を再文字起こしし、元タイムラインのタイムスタンプにマッピングする。"""
     import numpy as np
@@ -180,7 +214,7 @@ def transcribe_trimmed(model, audio: str, language: str | None, turns, padding: 
     waveform = load_audio_16k(audio)
     full_duration = waveform.shape[0] / sr
 
-    chunks, chunk_starts, chunk_speakers = [], [], []
+    chunks, chunk_starts, chunk_ends, chunk_speakers = [], [], [], []
     for start, end, speaker in turns:
         s = max(0, int((start - padding) * sr))
         e = min(waveform.shape[0], int((end + padding) * sr))
@@ -188,6 +222,7 @@ def transcribe_trimmed(model, audio: str, language: str | None, turns, padding: 
             continue
         chunks.append(waveform[s:e])
         chunk_starts.append(s / sr)
+        chunk_ends.append(e / sr)
         chunk_speakers.append(speaker)
     if not chunks:
         sys.exit("Error: 話者区間が見つかりませんでした")
@@ -203,10 +238,12 @@ def transcribe_trimmed(model, audio: str, language: str | None, turns, padding: 
     offsets = np.concatenate([[0.0], np.cumsum([len(c) / sr for c in chunks[:-1]])])
     assigned = []
     for seg in segments:
-        idx = int(np.searchsorted(offsets, seg.start, side="right") - 1)
-        idx = min(max(idx, 0), len(chunks) - 1)
-        orig_start = max(0.0, chunk_starts[idx] + (seg.start - offsets[idx]))
-        orig_end = max(0.0, chunk_starts[idx] + (seg.end - offsets[idx]))
+        mapped = map_segment_to_chunk(
+            seg.start, seg.end, offsets, chunk_starts, chunk_ends
+        )
+        if mapped is None:
+            continue
+        idx, orig_start, orig_end = mapped
         assigned.append((orig_start, orig_end, chunk_speakers[idx], seg.text.strip()))
     return assigned, info
 
@@ -254,23 +291,41 @@ def main() -> None:
     parser.add_argument("--remove-silence", action="store_true", help="pyannote の発話区間のみを連結した音声で文字起こしする（無音除去）")
     parser.add_argument("--turn-padding", type=float, default=0.25, help="発話区間の前後に残す余白(秒)。--remove-silence 時のみ有効")
     parser.add_argument("--output", default=None, help="出力ファイル。拡張子 .srt/.vtt/.txt で形式を選択。省略時は out/<音声ファイル名>.txt")
-    parser.add_argument("--show-progress", action="store_true", help="pyannote の進行状況を表示")
     args = parser.parse_args()
 
     if not Path(args.audio).is_file():
         sys.exit(f"Error: 音声ファイルが見つかりません: {args.audio}")
 
+    if (
+        args.min_speakers is not None
+        and args.max_speakers is not None
+        and args.min_speakers > args.max_speakers
+    ):
+        parser.error("--min-speakers は --max-speakers 以下にしてください")
+
     token = get_hf_token(args)
 
     print(f"[1/3] Whisper モデルを読み込み中: {args.model} ({args.device})", file=sys.stderr)
-    model, device = load_asr(args)
+    try:
+        model, device = load_asr(args)
+    except Exception as exc:
+        sys.exit(f"Error: Whisper モデルの読み込みに失敗しました: {exc}")
 
     print("[2/3] pyannote 話者分離パイプラインを読み込み中", file=sys.stderr)
-    pipeline = load_diarizer(token, device)
+    try:
+        pipeline = load_diarizer(token, device)
+    except Exception as exc:
+        sys.exit(
+            "Error: pyannote 話者分離パイプラインの読み込みに失敗しました。"
+            f"トークンの有効性と利用規約への同意を確認してください。\n詳細: {exc}"
+        )
 
-    diarization = normalize_diarization(
-        diarize(pipeline, args.audio, args.min_speakers, args.max_speakers)
-    )
+    try:
+        diarization = normalize_diarization(
+            diarize(pipeline, args.audio, args.min_speakers, args.max_speakers)
+        )
+    except Exception as exc:
+        sys.exit(f"Error: 話者分離に失敗しました: {exc}")
 
     print(f"[3/3] 文字起こし + 話者分離を実行中: {args.audio}", file=sys.stderr)
     if args.remove_silence:

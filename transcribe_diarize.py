@@ -128,7 +128,7 @@ def merge_segments(assigned: list[tuple], gap: float = 0.3) -> list[tuple]:
             continue
         p_start, p_end, p_speaker, p_text = merged[-1]
         if p_speaker == speaker and start - p_end <= gap:
-            merged[-1] = (p_start, end, speaker, (p_text + " " + text).strip())
+            merged[-1] = (p_start, end, speaker, " ".join((p_text + " " + text).split()))
         else:
             merged.append((start, end, speaker, text))
     return merged
@@ -265,7 +265,7 @@ def main() -> None:
     print(f"[1/3] Whisper モデルを読み込み中: {args.model} ({args.device})", file=sys.stderr)
     model, device = load_asr(args)
 
-    print(f"[2/3] pyannote 話者分離パイプラインを読み込み中", file=sys.stderr)
+    print("[2/3] pyannote 話者分離パイプラインを読み込み中", file=sys.stderr)
     pipeline = load_diarizer(token, device)
 
     diarization = normalize_diarization(
